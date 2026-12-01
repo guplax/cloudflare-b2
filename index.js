@@ -29,17 +29,98 @@ const HTTPS_PORT = "443";
 // How many times to retry a range request where the response is missing content-range
 const RANGE_RETRY_ATTEMPTS = 3;
 
+// Options added to every upstream fetch() when caching is disabled. With "no-store",
+// Cloudflare neither looks up the request in its cache nor stores the response.
+// Requires the "cache_option_enabled" compatibility flag, or a compatibility date
+// of 2024-11-11 or later.
+const NO_CACHE_FETCH_OPTIONS = { cache: 'no-store' };
+
+// Response headers that tell browsers, proxies and CDNs not to cache the response
+const NO_CACHE_RESPONSE_HEADERS = {
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'CDN-Cache-Control': 'no-store',
+    'Cloudflare-CDN-Cache-Control': 'no-store',
+    'Pragma': 'no-cache',
+    'Expires': '0',
+};
+
+// Response headers that let web pages on any origin use the response
+const CORS_RESPONSE_HEADERS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': '*',
+    // Needed by pages that set Cross-Origin-Embedder-Policy: require-corp
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+};
+
+// How long (in seconds) browsers may cache a CORS preflight when caching is enabled
+const CORS_PREFLIGHT_MAX_AGE = '86400';
+
+// A switch is on only if its variable is set to "true"
+function isEnabled(env, name) {
+    return String(env[name]) === 'true';
+}
+
 // Filter out cf-* and any other headers we don't want to include in the signature
 function filterHeaders(headers, env) {
+    const corsEnabled = isEnabled(env, 'ENABLE_CORS');
+
     // Suppress irrelevant IntelliJ warning
     // noinspection JSCheckFunctionSignatures
     return new Headers(Array.from(headers.entries())
         .filter(pair => !(
             UNSIGNABLE_HEADERS.includes(pair[0])
             || pair[0].startsWith('cf-')
+            // The worker handles CORS itself, so B2 doesn't need to see the origin
+            || (corsEnabled && pair[0] === 'origin')
             || ('ALLOWED_HEADERS' in env && !env['ALLOWED_HEADERS'].includes(pair[0]))
         ))
     );
+}
+
+// Answer a CORS preflight request. Common CORS headers are added later.
+function createPreflightResponse(request, env) {
+    return new Response(null, {
+        status: 204,
+        headers: {
+            'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+            // Echo the requested headers, because "*" does not cover "Authorization"
+            'Access-Control-Allow-Headers':
+                request.headers.get('access-control-request-headers') || '*',
+            'Access-Control-Max-Age':
+                isEnabled(env, 'ENABLE_CACHE') ? CORS_PREFLIGHT_MAX_AGE : '0',
+        },
+    });
+}
+
+// Apply the cache and CORS switches to a response before it goes to the client
+function applyResponseHeaders(response, env) {
+    const cacheEnabled = isEnabled(env, 'ENABLE_CACHE');
+    const corsEnabled = isEnabled(env, 'ENABLE_CORS');
+
+    if (cacheEnabled && !corsEnabled) {
+        // Nothing to change
+        return response;
+    }
+
+    // Headers of a response returned by fetch() are immutable, so make a copy
+    const newResponse = new Response(response.body, response);
+
+    if (!cacheEnabled) {
+        newResponse.headers.delete('Age');
+        for (const [name, value] of Object.entries(NO_CACHE_RESPONSE_HEADERS)) {
+            newResponse.headers.set(name, value);
+        }
+    }
+
+    if (corsEnabled) {
+        // Browsers reject credentials combined with a wildcard origin
+        newResponse.headers.delete('Access-Control-Allow-Credentials');
+        for (const [name, value] of Object.entries(CORS_RESPONSE_HEADERS)) {
+            newResponse.headers.set(name, value);
+        }
+    }
+
+    return newResponse;
 }
 
 function createHeadResponse(response) {
@@ -57,9 +138,8 @@ function isListBucketRequest(env, path) {
         || (env['BUCKET_NAME'] !== "$path" && path.length === 0); // https://bucket-name.endpoint/ or https://endpoint/
 }
 
-// Supress IntelliJ's "unused default export" warning
-// noinspection JSUnusedGlobalSymbols
-export default {
+// Proxy a GET or HEAD request to B2, if the configuration allows it
+const proxy = {
     async fetch(request, env) {
         // Only allow GET and HEAD methods
         if (!['GET', 'HEAD'].includes(request.method)){
@@ -145,6 +225,9 @@ export default {
             headers: headers
         });
 
+        // Bypass Cloudflare's cache for upstream requests unless caching is enabled
+        const cacheOptions = isEnabled(env, 'ENABLE_CACHE') ? undefined : NO_CACHE_FETCH_OPTIONS;
+
         // For large files, Cloudflare will return the entire file, rather than the requested range
         // So, if there is a range header in the request, check that the response contains the
         // content-range header. If not, abort the request and try again.
@@ -158,6 +241,7 @@ export default {
                     method: signedRequest.method,
                     headers: signedRequest.headers,
                     signal: controller.signal,
+                    ...cacheOptions,
                 });
                 if (response.headers.has("content-range")) {
                     // Only log if it didn't work first time
@@ -194,7 +278,7 @@ export default {
         }
 
         // Send the signed request to B2
-        const fetchPromise = fetch(signedRequest);
+        const fetchPromise = fetch(signedRequest, cacheOptions);
 
         if (requestMethod === 'HEAD') {
             const response = await fetchPromise;
@@ -202,7 +286,22 @@ export default {
             return createHeadResponse(response);
         }
 
-        // Return the upstream response unchanged
+        // Return the upstream response, its headers are adjusted by the exported handler
         return fetchPromise;
+    },
+};
+
+// Supress IntelliJ's "unused default export" warning
+// noinspection JSUnusedGlobalSymbols
+export default {
+    async fetch(request, env) {
+        // Preflight requests are answered here and are never sent to B2
+        const isPreflight = request.method === 'OPTIONS' && isEnabled(env, 'ENABLE_CORS');
+        const response = isPreflight
+            ? createPreflightResponse(request, env)
+            : await proxy.fetch(request, env);
+
+        // Apply the cache and CORS switches
+        return applyResponseHeaders(response, env);
     },
 };

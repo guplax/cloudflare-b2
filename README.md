@@ -20,7 +20,7 @@ npm install
 
 ## Worker Configuration
 
-Open `wrangler.toml` and configure `B2_APPLICATION_KEY_ID`, `B2_ENDPOINT` and `BUCKET_NAME`. You may also configure `ALLOWED_HEADERS` to restrict the set of headers that will be signed and included in the upstream request to Backblaze B2, and `RCLONE_DOWNLOAD` to use the worker with rclone's `--b2-download-url` option.
+Open `wrangler.toml` and configure `B2_APPLICATION_KEY_ID`, `B2_ENDPOINT` and `BUCKET_NAME`. You may also configure `ALLOWED_HEADERS` to restrict the set of headers that will be signed and included in the upstream request to Backblaze B2, `RCLONE_DOWNLOAD` to use the worker with rclone's `--b2-download-url` option, `ENABLE_CACHE` to switch [caching](#caching) on or off, and `ENABLE_CORS` to switch [CORS headers](#cors) on or off.
 
 ```toml
 [vars]
@@ -40,6 +40,13 @@ ALLOW_LIST_BUCKET = "<true, if you want to allow clients to list objects, otherw
 # If set, the worker will strip the `file/` prefix from incoming request paths.
 # See https://rclone.org/b2/#b2-download-url
 RCLONE_DOWNLOAD = "<true, if you are using the Worker to proxy downloads for rclone, otherwise false>"
+# Cache switch. "false" (or any value other than "true") disables caching: upstream
+# requests bypass Cloudflare's cache and responses are marked "no-store".
+# "true" allows caching, following the Cache-Control headers sent by Backblaze B2.
+ENABLE_CACHE = "false"
+# CORS switch. "true" adds CORS headers, so that web pages on any origin can read
+# the responses, and answers OPTIONS preflight requests. Any other value disables it.
+ENABLE_CORS = "true"
 # If set, these headers will be included in the signed upstream request
 # alongside the minimal set of headers required for an AWS v4 signature:
 # "authorization", "x-amz-content-sha256" and "x-amz-date".
@@ -108,6 +115,7 @@ By default, all HTTP headers in the downstream request from the client are signe
 * Cloudflare headers with the prefix `cf-`, plus `x-forwarded-proto` and `x-real-ip`: these are set in the downstream request by Cloudflare, rather than by the client. In addition, `x-real-ip` is removed from the upstream request.
 * `accept-encoding`: No matter what the client passes, Cloudflare sets `accept-encoding` in the incoming request to `gzip, br` and then modifies the outgoing request, setting `accept-encoding` to `gzip`. This breaks the AWS v4 signature.
 * Conditional headers such as `if-match` and `if-modified-since` may be sent by the client but Cloudflare does not forward them in the upstream request if it does not have the resource in its cache, since Cloudflare needs the resource unconditionally.
+* `origin`, only if `ENABLE_CORS` is `true`: the worker handles [CORS](#cors) itself, so the header is not included in the upstream request.
 
 If you wish to further restrict the set of headers that will be signed and included, you can configure `ALLOWED_HEADERS` in `wrangler.toml`. If `ALLOWED_HEADERS` is set, then  the listed headers will be included in the signed upstream request alongside the minimal set of headers required for an AWS v4 signature: `authorization`, `x-amz-content-sha256` and `x-amz-date`.
 
@@ -131,6 +139,50 @@ ALLOWED_HEADERS = [
 
 Note that HTTP headers are not case-sensitive. `host` will match `host`, `Host` and `HOST`.
 
+### Caching
+
+The `ENABLE_CACHE` variable switches caching on or off. Caching is disabled unless the value is `true`:
+
+```toml
+ENABLE_CACHE = "false"
+```
+
+| Behavior | Caching disabled (default) | `ENABLE_CACHE = "true"` |
+|---|---|---|
+| Upstream `fetch()` to Backblaze B2 | `cache: "no-store"`, so Cloudflare's cache is bypassed | Cloudflare's default caching behavior |
+| `Cache-Control` sent to the client | `no-store, no-cache, must-revalidate, max-age=0` | As received from Backblaze B2 |
+| `CDN-Cache-Control` and `Cloudflare-CDN-Cache-Control` | `no-store` | As received from Backblaze B2 |
+| `Pragma` and `Expires` | `no-cache` and `0` | As received from Backblaze B2 |
+| `Age` | Removed | As received from Backblaze B2 |
+| `Access-Control-Max-Age` on CORS preflight responses | `0` | `86400` |
+
+Notes:
+
+* `cache: "no-store"` requires the `cache_option_enabled` compatibility flag, which is set in `wrangler.toml`, or a compatibility date of `2024-11-11` or later. Without either of them, requests proxied to Backblaze B2 fail while caching is disabled.
+* `wrangler.toml` also sets `enabled = false` in the `[cache]` section, which keeps [Workers Caching](https://developers.cloudflare.com/workers/cache/configuration/) turned off. This is applied when you deploy the worker, and does not follow `ENABLE_CACHE`.
+* With caching disabled, every download is fetched from Backblaze B2.
+* Disabling caching does not remove copies that browsers have already stored. Those copies remain until they expire or the browser cache is cleared.
+
+### CORS
+
+Set `ENABLE_CORS` to `true` to let web pages on any origin read files through the worker. Any other value disables this feature.
+
+```toml
+ENABLE_CORS = "true"
+```
+
+When enabled, the worker adds these headers to its responses:
+
+| Header | Value |
+|---|---|
+| `Access-Control-Allow-Origin` | `*` |
+| `Access-Control-Expose-Headers` | `*` |
+| `Cross-Origin-Resource-Policy` | `cross-origin` |
+
+The worker also answers `OPTIONS` preflight requests with status `204`, allowing the `GET`, `HEAD` and `OPTIONS` methods, along with the request headers that the browser asks for. If you set `ALLOWED_HEADERS`, headers that are not in that list are still left out of the upstream request. You do not need to configure CORS rules on the bucket.
+
+Since the allowed origin is `*`, browsers block scripts from reading responses to requests made with credentials, for example `fetch()` with `credentials: "include"`. Enabling CORS lets any website read the files that the worker serves, so leave it disabled if that is not what you want.
+
 ## Rclone Custom Endpoint for Downloads
 
 [Rclone's B2 integration](https://rclone.org/b2/) includes an option to specify a custom endpoint for downloads: [`--b2-download-url`](https://rclone.org/b2/#b2-download-url). Given such a custom endpoint, rather than reading files directly via the B2 Native API, Rclone reads them from that endpoint.
@@ -144,6 +196,8 @@ RCLONE_DOWNLOAD = "true"
 Rclone assumes that the Cloudflare endpoint is proxying the B2 Native API, which supports "friendly" download URLs of the form `https://f000.backblazeb2.com/file/bucket-name/path/to/file.txt`. So, given the custom endpoint `https://mysubdomain.mydomain.tld`, Rclone requests a URL such as `https://mysubdomain.mydomain.tld/file/bucket-name/path/to/file.txt`.
 
 ## Bucket Configuration
+
+This section only applies if `ENABLE_CACHE` is `true`. With [caching](#caching) disabled, the worker replaces the `Cache-Control` header received from Backblaze B2, so no bucket setting is needed.
 
 Since the bucket is private, the Cloudflare Worker signs each request to Backblaze B2 using the application key, and includes the signature in the request’s `Authorization` HTTP header. By default, [Cloudflare does not cache content](https://developers.cloudflare.com/cache/concepts/cache-control/#conditions) where the request contains the `Authorization` header, so you must set your bucket’s info to include a cache-control directive.
 

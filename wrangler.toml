@@ -2,8 +2,16 @@ name = "cloudflare-b2"
 
 workers_dev = true
 compatibility_date = "2023-09-04"
+# Required for fetch() with cache: "no-store", which is used when caching is disabled.
+# Remove this flag if you raise compatibility_date to 2024-11-11 or later.
+compatibility_flags = ["cache_option_enabled"]
 
 main = "index.js"
+
+# Keeps Workers Caching (a cache in front of the Worker) turned off. This is a
+# deploy-time setting and does not follow ENABLE_CACHE.
+[cache]
+enabled = false
 
 # Don't put your application key in this file!
 # You should set it as a secret in the Cloudflare dashboard or at the command line:
@@ -25,6 +33,13 @@ ALLOW_LIST_BUCKET = "<true, if you want to allow clients to list objects, otherw
 # If set, the worker will strip the `file/` prefix from incoming request paths.
 # See https://rclone.org/b2/#b2-download-url
 RCLONE_DOWNLOAD = "<true, if you are using the Worker to proxy downloads for rclone, otherwise false>"
+# Cache switch. "false" (or any value other than "true") disables caching: upstream
+# requests bypass Cloudflare's cache and responses are marked "no-store".
+# "true" allows caching, following the Cache-Control headers sent by Backblaze B2.
+ENABLE_CACHE = "false"
+# CORS switch. "true" adds CORS headers, so that web pages on any origin can read
+# the responses, and answers OPTIONS preflight requests. Any other value disables it.
+ENABLE_CORS = "true"
 # If set, these headers will be included in the signed upstream request
 # alongside the minimal set of headers required for an AWS v4 signature:
 # "authorization", "x-amz-content-sha256" and "x-amz-date".
